@@ -1,0 +1,1513 @@
+-- FunkyAutoplayer.lua  v2.0.0  (2026-12-23)
+-- Luau, executor script. Single file.
+--
+-- Ground truth (from FunkyProbe output, 2026-12-23, Madium 4.0, taken in the song menu, not mid-song):
+--   PlayerGui.Window.Game.Fields.{Left,Right}.Inner.Lane{1..4}      Frame 119x119, centers y=612
+--   Lane{n}.Receptor                                                 children: LayeredSprite (Frame), Splash (Frame)
+--   Left lane x: 163 282 401 520 | Right lane x: 846 965 1084 1203  (probe screen space)
+--   VirtualInputManager key events reach UserInputService (gameProcessed=false) for Left/Down/Up/Right/A/S/W/D.
+-- NOT known yet: where note objects are parented, which side is the local player, the in-game key binds.
+-- So: notes are found by motion anywhere under PlayerGui.Window.Game, the side is a menu option (+ calibrate),
+-- and the lane keys are assumed. Use "dump lanes" in the TARGET tab during a song to settle the unknowns.
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+if env.__FA_UNLOAD then pcall(env.__FA_UNLOAD) end
+
+local cloneref = (type(cloneref) == "function") and cloneref or function(i) return i end
+local function svc(n) return cloneref(game:GetService(n)) end
+
+local Players = svc("Players")
+local RunService = svc("RunService")
+local UserInputService = svc("UserInputService")
+local VirtualInputManager = svc("VirtualInputManager")
+local HttpService = svc("HttpService")
+local TweenService = svc("TweenService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local VERSION = "2.0.0"
+local BUILD_DATE = "2026-12-23"
+local LANES = 4
+local LANE_NAMES = { "Left", "Down", "Up", "Right" }
+local SIDES = { "Left", "Right" }
+local CONFIG_DIR = "FunkyBench"
+local CONFIG_FILE = CONFIG_DIR .. "/config.json"
+
+-- Settings ----------------------------------------------------------------------------------------
+-- Keys: [assumed | FF build unknown | not from a dump | unverified] lane order assumed Left,Down,Up,Right.
+-- Timing: [uncalibrated | no build | n/a | unverified]
+local Defaults = {
+    Enabled = false,
+    ToggleKey = "F5",
+    MenuKey = "Insert",
+    Keys = { "Left", "Down", "Up", "Right" },
+    Side = 1, -- 1 auto (detects your field), 2 both, 3 left, 4 right
+    TolerancePx = 14,
+    LeadMs = 0,
+    HoldMs = 50,
+    HoldNotes = true,
+    Humanize = false,
+    MissChance = 0,
+    JitterMs = 0,
+    SizeTolPct = 45,
+    Debug = false,
+    HUD = true,
+    Scale = 100,
+    Accent = 1,
+}
+
+local Range = {
+    TolerancePx = { 4, 40, 1 },
+    LeadMs = { -40, 160, 1 },
+    HoldMs = { 30, 150, 5 },
+    MissChance = { 0, 30, 1 },
+    JitterMs = { 0, 60, 1 },
+    SizeTolPct = { 10, 100, 1 },
+    Scale = { 70, 140, 5 },
+    Accent = { 1, 4, 1 },
+    Side = { 1, 4, 1 },
+}
+
+local Accents = {
+    { "ember", Color3.fromRGB(255, 122, 61) },
+    { "acid", Color3.fromRGB(176, 255, 64) },
+    { "ice", Color3.fromRGB(84, 200, 255) },
+    { "magenta", Color3.fromRGB(255, 72, 160) },
+}
+
+local function deepcopy(t)
+    if type(t) ~= "table" then return t end
+    local o = {}
+    for k, v in pairs(t) do o[k] = deepcopy(v) end
+    return o
+end
+
+local S = deepcopy(Defaults)
+
+-- Runtime state -----------------------------------------------------------------------------------
+local alive = true
+local conns = {}
+local ours = {}
+local logLines = {}
+local warned = {}
+local refreshers = {}
+local readouts = {}
+local fastUpdaters = {}
+
+local function newWeak() return setmetatable({}, { __mode = "k" }) end
+
+local State = {
+    ready = false,
+    cols = {},
+    gameFrame = nil,
+    tracked = {},
+    trackConns = {},
+    armed = newWeak(),
+    prev = newWeak(),
+    status = "starting",
+    lastArrowAt = 0,
+    fps = 0,
+    fpsAcc = 0,
+    fpsN = 0,
+    refW = 0,
+    refH = 0,
+    trackedCount = 0,
+    resolvedSide = nil,
+    calibrating = false,
+    lastCalib = 0,
+}
+
+local stats = { taps = 0, skipped = 0 }
+local lanes = {}
+for i = 1, LANES do
+    lanes[i] = { down = false, tapUntil = 0, holdActive = false, lastFire = 0 }
+end
+
+local function log(msg)
+    print("[FA] " .. msg)
+    table.insert(logLines, string.format("%7.1f  %s", os.clock() % 100000, msg))
+    if #logLines > 9 then table.remove(logLines, 1) end
+end
+
+local function warnOnce(k, msg)
+    if not warned[k] then
+        warned[k] = true
+        log(msg)
+    end
+end
+
+-- Pure helpers ------------------------------------------------------------------------------------
+
+local function center(o)
+    local p, s = o.AbsolutePosition, o.AbsoluteSize
+    return Vector2.new(p.X + s.X * 0.5, p.Y + s.Y * 0.5)
+end
+
+local function finiteVec(v)
+    return v.X == v.X and v.Y == v.Y and math.abs(v.X) < 1e5 and math.abs(v.Y) < 1e5
+end
+
+local function median(list)
+    local t = table.clone(list)
+    table.sort(t)
+    return t[math.ceil(#t / 2)]
+end
+
+local function getKeyCode(name)
+    if type(name) ~= "string" then return nil end
+    local ok, v = pcall(function() return Enum.KeyCode[name] end)
+    if ok and v and v ~= Enum.KeyCode.Unknown then return v end
+    return nil
+end
+
+local function rname()
+    local t = {}
+    for i = 1, 12 do t[i] = string.char(math.random(97, 122)) end
+    return table.concat(t)
+end
+
+local function pathOf(inst)
+    local parts = {}
+    local n = inst
+    while n and n ~= game do
+        table.insert(parts, 1, n.Name)
+        n = n.Parent
+    end
+    return table.concat(parts, ".")
+end
+
+local function sideActive(side)
+    if S.Side == 1 then return State.resolvedSide == side end
+    return S.Side == 2 or (S.Side == 3 and side == "Left") or (S.Side == 4 and side == "Right")
+end
+
+-- Input -------------------------------------------------------------------------------------------
+
+local function setKey(i, down)
+    local code = getKeyCode(S.Keys[i])
+    if not code then
+        warnOnce("key" .. i, "lane " .. LANE_NAMES[i] .. ": '" .. tostring(S.Keys[i]) .. "' is not a valid KeyCode")
+        return false
+    end
+    local ok, err = pcall(function()
+        VirtualInputManager:SendKeyEvent(down, code, false, game)
+    end)
+    if not ok then
+        warnOnce("vim", "SendKeyEvent failed: " .. tostring(err))
+        return false
+    end
+    return true
+end
+
+local function releaseAll()
+    for i = 1, LANES do
+        local L = lanes[i]
+        if L.down then
+            setKey(i, false)
+            L.down = false
+        end
+        L.tapUntil = 0
+        L.holdActive = false
+    end
+end
+
+-- Target resolution -------------------------------------------------------------------------------
+
+local function untrack()
+    for _, c in ipairs(State.trackConns) do c:Disconnect() end
+    State.trackConns = {}
+    State.tracked = {}
+    State.trackedCount = 0
+    State.armed = newWeak()
+    State.prev = newWeak()
+end
+
+local function trackRoot(root)
+    untrack()
+    for _, d in ipairs(root:GetDescendants()) do
+        if d:IsA("GuiObject") then
+            State.tracked[d] = true
+            State.trackedCount += 1
+        end
+    end
+    table.insert(State.trackConns, root.DescendantAdded:Connect(function(d)
+        if d:IsA("GuiObject") and not State.tracked[d] then
+            State.tracked[d] = true
+            State.trackedCount += 1
+        end
+    end))
+    table.insert(State.trackConns, root.DescendantRemoving:Connect(function(d)
+        if State.tracked[d] then
+            State.tracked[d] = nil
+            State.trackedCount -= 1
+        end
+        State.armed[d] = nil
+        State.prev[d] = nil
+    end))
+end
+
+local function resolveCols()
+    local win = PlayerGui:FindFirstChild("Window")
+    local gameFrame = win and win:FindFirstChild("Game")
+    local fields = gameFrame and gameFrame:FindFirstChild("Fields")
+    if not fields then return nil, "PlayerGui.Window.Game.Fields not found" end
+    local cols = {}
+    for _, side in ipairs(SIDES) do
+        local sf = fields:FindFirstChild(side)
+        local inner = sf and sf:FindFirstChild("Inner")
+        if inner then
+            for lane = 1, LANES do
+                local lf = inner:FindFirstChild("Lane" .. lane)
+                if lf and lf:IsA("GuiObject") then
+                    local r = lf:FindFirstChild("Receptor")
+                    local target = (r and r:IsA("GuiObject") and r.AbsoluteSize.X > 2) and r or lf
+                    cols[#cols + 1] = { side = side, lane = lane, obj = target, c = center(target) }
+                end
+            end
+        end
+    end
+    if #cols == 0 then return nil, "no Lane frames under Fields.*.Inner" end
+    return cols, gameFrame
+end
+
+local function colsValid()
+    if not State.ready or not State.gameFrame or not State.gameFrame.Parent then return false end
+    for _, col in ipairs(State.cols) do
+        if not col.obj.Parent then return false end
+    end
+    return true
+end
+
+task.spawn(function()
+    while alive do
+        if not colsValid() then
+            if State.ready then
+                State.ready = false
+                releaseAll()
+                untrack()
+                State.resolvedSide = nil
+                log("target lost, searching")
+            end
+            local cols, extra = resolveCols()
+            if cols then
+                State.cols = cols
+                State.gameFrame = extra
+                trackRoot(extra)
+                State.ready = true
+                State.lastArrowAt = os.clock()
+                State.status = "ready"
+                State.resolvedSide = nil
+                log(string.format("target found: %d lane frames, %d GuiObjects tracked", #cols, State.trackedCount))
+            else
+                State.status = extra
+            end
+        end
+        task.wait(0.5)
+    end
+end)
+
+-- Autoplay core -----------------------------------------------------------------------------------
+
+local function fireLane(i, withTail)
+    local L = lanes[i]
+    local now = os.clock()
+    if now - L.lastFire < 0.035 then return end
+    L.lastFire = now
+    if S.Humanize and not withTail and math.random() * 100 < S.MissChance then
+        stats.skipped += 1
+        return
+    end
+    local function go()
+        L.tapUntil = os.clock() + S.HoldMs / 1000
+        stats.taps += 1
+    end
+    if S.Humanize and S.JitterMs > 0 then
+        task.delay(math.random() * S.JitterMs / 1000, go)
+    else
+        go()
+    end
+end
+
+local function headHasTail(tailList, c, refH)
+    for _, t in ipairs(tailList) do
+        local half = t.h * 0.5 + refH
+        if c.Y >= t.c.Y - half and c.Y <= t.c.Y + half then return true end
+    end
+    return false
+end
+
+local dbgGui, dbgBoxes
+local screen -- set by the UI section
+
+local function updateDebug()
+    if not S.Debug or not State.ready then
+        if dbgGui then dbgGui.Enabled = false end
+        return
+    end
+    if not dbgGui then
+        dbgGui = Instance.new("ScreenGui")
+        dbgGui.Name = rname()
+        dbgGui.ResetOnSpawn = false
+        dbgGui.IgnoreGuiInset = true
+        dbgGui.DisplayOrder = 9998
+        dbgGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        dbgBoxes = {}
+        for i = 1, 8 do
+            local f = Instance.new("Frame")
+            f.BackgroundTransparency = 1
+            f.BorderSizePixel = 0
+            local st = Instance.new("UIStroke")
+            st.Thickness = 2
+            st.Parent = f
+            local lb = Instance.new("TextLabel")
+            lb.BackgroundTransparency = 1
+            lb.Size = UDim2.new(1, 0, 0, 14)
+            lb.Position = UDim2.new(0, 0, 1, 2)
+            lb.Font = Enum.Font.RobotoMono
+            lb.TextSize = 11
+            lb.TextColor3 = Color3.new(1, 1, 1)
+            lb.TextStrokeTransparency = 0.4
+            lb.Parent = f
+            f.Parent = dbgGui
+            dbgBoxes[i] = { frame = f, stroke = st, label = lb }
+        end
+        ours[dbgGui] = true
+        dbgGui.Parent = State.uiParent
+    end
+    dbgGui.Enabled = true
+    local win = State.gameFrame and State.gameFrame:FindFirstAncestorOfClass("ScreenGui")
+    if win then dbgGui.IgnoreGuiInset = win.IgnoreGuiInset end
+    for i = 1, 8 do
+        local b = dbgBoxes[i]
+        local col = State.cols[i]
+        if col and col.obj.Parent then
+            local o = col.obj
+            b.frame.Visible = true
+            b.frame.Position = UDim2.fromOffset(o.AbsolutePosition.X, o.AbsolutePosition.Y)
+            b.frame.Size = UDim2.fromOffset(o.AbsoluteSize.X, o.AbsoluteSize.Y)
+            local active = sideActive(col.side)
+            b.label.Text = string.sub(col.side, 1, 1) .. col.lane
+            b.stroke.Color = (active and lanes[col.lane].down) and Color3.fromRGB(80, 255, 120)
+                or (active and Color3.fromRGB(255, 80, 80) or Color3.fromRGB(110, 110, 110))
+        else
+            b.frame.Visible = false
+        end
+    end
+end
+
+local function onFrame(dt)
+    if not alive or dt <= 0 then return end
+    State.fpsAcc += dt
+    State.fpsN += 1
+    if State.fpsAcc >= 0.5 then
+        State.fps = State.fpsN / State.fpsAcc
+        State.fpsAcc, State.fpsN = 0, 0
+    end
+    if not State.ready then
+        if dbgGui then dbgGui.Enabled = false end
+        return
+    end
+
+    local active, widths, heights = {}, {}, {}
+    for _, col in ipairs(State.cols) do
+        local o = col.obj
+        if not o.Parent then return end
+        local s = o.AbsoluteSize
+        local c = center(o)
+        if finiteVec(c) and s.X > 2 and s.Y > 2 then
+            col.c = c
+            if sideActive(col.side) then
+                active[#active + 1] = col
+                widths[#widths + 1] = s.X
+                heights[#heights + 1] = s.Y
+            end
+        end
+    end
+    for i = 1, LANES do lanes[i].holdActive = false end
+    updateDebug()
+
+    if #active == 0 then
+        if S.Side == 1 then
+            State.status = State.calibrating and "detecting your side..." or "side unresolved (enable autoplay or press detect)"
+        else
+            State.status = "selected side has no lane frames"
+        end
+        releaseAll()
+        return
+    end
+    State.status = "tracking " .. #active .. " lanes"
+
+    if not S.Enabled or UserInputService:GetFocusedTextBox() ~= nil then
+        releaseAll()
+        if next(State.prev) ~= nil then State.prev = newWeak() end
+        return
+    end
+
+    local refW, refH = median(widths), median(heights)
+    State.refW, State.refH = refW, refH
+    local tol = S.SizeTolPct / 100
+    local heads, tails = {}, {}
+    for _, col in ipairs(active) do tails[col] = {} end
+
+    for obj in pairs(State.tracked) do
+        local cn = obj.ClassName
+        if (cn == "ImageLabel" or cn == "ImageButton" or cn == "Frame") and obj.Visible then
+            local s = obj.AbsoluteSize
+            if s.X > 1 and s.Y > 1 then
+                local isHead = math.abs(s.X / refW - 1) <= tol and math.abs(s.Y / refH - 1) <= tol
+                local isTail = (not isHead) and S.HoldNotes and s.X <= refW * 0.7 and s.Y >= s.X * 1.5 and s.Y >= refW * 0.5
+                if (isHead or isTail) and (cn == "Frame" or obj.ImageTransparency < 0.9) then
+                    local c = center(obj)
+                    if finiteVec(c) then
+                        local best, bd = nil, math.huge
+                        for _, col in ipairs(active) do
+                            local d = math.abs(c.X - col.c.X)
+                            if d < bd then best, bd = col, d end
+                        end
+                        if best and bd <= refW * 0.5 then
+                            if isHead then
+                                heads[#heads + 1] = { obj = obj, c = c, col = best }
+                            else
+                                table.insert(tails[best], { c = c, h = s.Y })
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for _, col in ipairs(active) do
+        for _, t in ipairs(tails[col]) do
+            if math.abs(col.c.Y - t.c.Y) <= t.h * 0.5 + S.TolerancePx then
+                lanes[col.lane].holdActive = true
+                break
+            end
+        end
+    end
+
+    local now = os.clock()
+    local prev = State.prev
+    for _, h in ipairs(heads) do
+        local p = prev[h.obj]
+        prev[h.obj] = h.c
+        if p and math.abs(h.c.Y - p.Y) <= refH * 2 then
+            local vy = (h.c.Y - p.Y) / dt
+            local ay = math.abs(vy)
+            if ay >= 40 then
+                State.lastArrowAt = now
+                local sign = vy > 0 and 1 or -1
+                local remaining = (h.col.c.Y - h.c.Y) * sign
+                if State.armed[h.obj] and remaining > S.TolerancePx * 6 then State.armed[h.obj] = nil end
+                if not State.armed[h.obj]
+                    and remaining >= -S.TolerancePx * 2
+                    and remaining <= S.TolerancePx + ay * (S.LeadMs / 1000 + dt) then
+                    State.armed[h.obj] = true
+                    fireLane(h.col.lane, headHasTail(tails[h.col], h.c, refH))
+                end
+            end
+        end
+    end
+
+    for i = 1, LANES do
+        local L = lanes[i]
+        local want = L.holdActive or os.clock() < L.tapUntil
+        if want ~= L.down then
+            if setKey(i, want) then L.down = want end
+        end
+    end
+end
+
+-- Tools: side calibration and dump ----------------------------------------------------------------
+
+local function signature(root)
+    local t = {}
+    for _, d in ipairs(root:GetDescendants()) do
+        if d:IsA("GuiObject") then
+            local extra
+            if d:IsA("ImageLabel") or d:IsA("ImageButton") then
+                extra = string.format("%.3f%s", d.ImageTransparency, d.ImageColor3:ToHex())
+            else
+                extra = string.format("%.3f%s", d.BackgroundTransparency, d.BackgroundColor3:ToHex())
+            end
+            t[#t + 1] = string.format("%s%.0f,%.0f%s", tostring(d.Visible), d.AbsoluteSize.X, d.AbsoluteSize.Y, extra)
+        end
+    end
+    return table.concat(t, "|")
+end
+
+-- Side detection: for each lane, sample both fields' receptors with no key held (control), then with
+-- our key held. The field whose receptor changes only while we press is ours. Opponent animations
+-- show up in the control window and are discarded.
+local function resolveSide()
+    if State.calibrating then return end
+    if not State.ready then log("side detect: no target yet") return end
+    State.calibrating = true
+    State.lastCalib = os.clock()
+    task.spawn(function()
+        local score = { Left = 0, Right = 0 }
+        for lane = 1, LANES do
+            if not alive or not State.ready then break end
+            local watch = {}
+            for _, col in ipairs(State.cols) do
+                if col.lane == lane and col.obj.Parent then watch[col.side] = col.obj end
+            end
+            local before, after, ctrl, hit = {}, {}, {}, {}
+            for side, o in pairs(watch) do before[side] = signature(o) end
+            task.wait(0.09)
+            for side, o in pairs(watch) do
+                after[side] = signature(o)
+                ctrl[side] = (after[side] ~= before[side])
+            end
+            if setKey(lane, true) then
+                for _ = 1, 3 do
+                    task.wait(0.035)
+                    for side, o in pairs(watch) do
+                        if signature(o) ~= after[side] then hit[side] = true end
+                    end
+                end
+                setKey(lane, false)
+            end
+            for side in pairs(watch) do
+                if hit[side] and not ctrl[side] then score[side] += 1 end
+            end
+            task.wait(0.05)
+        end
+        local l, r = score.Left, score.Right
+        if l >= 2 and l > r then
+            State.resolvedSide = "Left"
+            log(string.format("side detect: LEFT is yours (votes L%d R%d)", l, r))
+        elseif r >= 2 and r > l then
+            State.resolvedSide = "Right"
+            log(string.format("side detect: RIGHT is yours (votes L%d R%d)", l, r))
+        else
+            log(string.format("side detect: unresolved (votes L%d R%d). pick the side by hand or check lane keys", l, r))
+        end
+        State.calibrating = false
+        for _, fn in ipairs(refreshers) do pcall(fn) end
+    end)
+end
+
+task.spawn(function()
+    while alive do
+        if S.Enabled and S.Side == 1 and State.ready and not State.resolvedSide
+            and not State.calibrating and os.clock() - State.lastCalib > 3 then
+            resolveSide()
+        end
+        task.wait(0.5)
+    end
+end)
+
+local function dumpNow()
+    if not State.ready then log("dump: no target yet") return end
+    task.spawn(function()
+        local out = {}
+        local function P(s) out[#out + 1] = s end
+        P("== Game / Fields attributes ==")
+        local fields = State.gameFrame:FindFirstChild("Fields")
+        for _, inst in ipairs({ State.gameFrame, fields, fields and fields:FindFirstChild("Left"), fields and fields:FindFirstChild("Right") }) do
+            if inst then
+                for k, v in pairs(inst:GetAttributes()) do P(pathOf(inst) .. "  @" .. k .. " = " .. tostring(v)) end
+            end
+        end
+        P("local user: " .. LocalPlayer.Name .. " id " .. LocalPlayer.UserId)
+
+        P("== lane frames ==")
+        for _, col in ipairs(State.cols) do
+            P(string.format("%s Lane%d  %s  center (%.0f,%.0f)  size %.0fx%.0f", col.side, col.lane, pathOf(col.obj),
+                col.c.X, col.c.Y, col.obj.AbsoluteSize.X, col.obj.AbsoluteSize.Y))
+        end
+
+        P("== moving GuiObjects under Window.Game (0.3s sample) ==")
+        local a = {}
+        for obj in pairs(State.tracked) do
+            if obj.Parent and obj.Visible then a[obj] = center(obj) end
+        end
+        task.wait(0.3)
+        local moving = {}
+        for obj, p0 in pairs(a) do
+            if obj.Parent then
+                local d = center(obj) - p0
+                if d.Magnitude >= 6 then moving[#moving + 1] = { o = obj, v = d / 0.3 } end
+            end
+        end
+        table.sort(moving, function(x, y) return x.v.Magnitude > y.v.Magnitude end)
+        P("moving: " .. #moving .. (#moving == 0 and "  (nothing moved: dump again while notes are scrolling)" or ""))
+        for i = 1, math.min(#moving, 70) do
+            local m = moving[i]
+            local o = m.o
+            local img = (o:IsA("ImageLabel") or o:IsA("ImageButton")) and o.Image or "-"
+            P(string.format("  %s | %s | %.0fx%.0f | v(%.0f,%.0f) | %s", pathOf(o), o.ClassName,
+                o.AbsoluteSize.X, o.AbsoluteSize.Y, m.v.X, m.v.Y, img))
+        end
+
+        P("== tree under Window.Game (depth 5, 240 lines) ==")
+        local lines = 0
+        local function walk(inst, depth)
+            if depth > 5 or lines > 240 then return end
+            for _, ch in ipairs(inst:GetChildren()) do
+                lines += 1
+                if lines > 240 then return end
+                local extra = ""
+                if ch:IsA("GuiObject") then
+                    extra = string.format(" vis=%s %.0fx%.0f", tostring(ch.Visible), ch.AbsoluteSize.X, ch.AbsoluteSize.Y)
+                end
+                P(string.rep("  ", depth) .. ch.Name .. " [" .. ch.ClassName .. "]" .. extra)
+                walk(ch, depth + 1)
+            end
+        end
+        walk(State.gameFrame, 1)
+
+        local text = table.concat(out, "\n")
+        if type(writefile) == "function" then
+            pcall(function()
+                if type(isfolder) == "function" and not isfolder(CONFIG_DIR) then makefolder(CONFIG_DIR) end
+                writefile(CONFIG_DIR .. "/dump.txt", text)
+            end)
+        end
+        if type(setclipboard) == "function" then pcall(setclipboard, text) end
+        log("dump done: " .. #out .. " lines, in workspace/" .. CONFIG_DIR .. "/dump.txt and clipboard")
+    end)
+end
+
+-- Config I/O --------------------------------------------------------------------------------------
+
+local hasFS = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+local refreshAll
+local applyAccent
+
+local function saveConfig()
+    if not hasFS then
+        log("no filesystem functions in this executor, save skipped")
+        return
+    end
+    pcall(function()
+        if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(CONFIG_DIR) then
+            makefolder(CONFIG_DIR)
+        end
+    end)
+    local ok, err = pcall(function() writefile(CONFIG_FILE, HttpService:JSONEncode(S)) end)
+    log(ok and ("config saved: " .. CONFIG_FILE) or ("save failed: " .. tostring(err)))
+end
+
+local function loadConfig()
+    if not hasFS or not isfile(CONFIG_FILE) then
+        log("no saved config found")
+        return
+    end
+    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(CONFIG_FILE)) end)
+    if not ok or type(data) ~= "table" then
+        log("config unreadable, kept current settings")
+        return
+    end
+    for k, def in pairs(Defaults) do
+        local v = data[k]
+        if k == "Keys" then
+            if type(v) == "table" then
+                for i = 1, LANES do
+                    if getKeyCode(v[i]) then S.Keys[i] = v[i] end
+                end
+            end
+        elseif type(v) == type(def) then
+            if type(def) == "number" and Range[k] then
+                v = math.clamp(v, Range[k][1], Range[k][2])
+            elseif (k == "ToggleKey" or k == "MenuKey") and not getKeyCode(v) then
+                v = def
+            end
+            S[k] = v
+        end
+    end
+    S.Enabled = false
+    applyAccent()
+    refreshAll()
+    log("config loaded")
+end
+
+-- UI ----------------------------------------------------------------------------------------------
+
+local function guiParent()
+    local ok, h = pcall(function() return type(gethui) == "function" and gethui() or nil end)
+    if ok and h then return h end
+    ok, h = pcall(function() return svc("CoreGui") end)
+    if ok and h then
+        local t = Instance.new("Folder")
+        local w = pcall(function() t.Parent = h end)
+        t:Destroy()
+        if w then return h end
+    end
+    return PlayerGui
+end
+
+State.uiParent = guiParent()
+
+local FONT_BODY = Enum.Font.RobotoMono
+local FONT_HEAD = Enum.Font.Oswald
+
+local Theme = {
+    bg = Color3.fromRGB(11, 11, 15),
+    panel = Color3.fromRGB(18, 18, 24),
+    panel2 = Color3.fromRGB(27, 27, 35),
+    line = Color3.fromRGB(44, 44, 56),
+    text = Color3.fromRGB(226, 226, 234),
+    dim = Color3.fromRGB(124, 124, 142),
+    good = Color3.fromRGB(86, 232, 128),
+    accent = Accents[1][2],
+}
+
+local function tween(o, t, props)
+    TweenService:Create(o, TweenInfo.new(t, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+end
+
+local function new(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    if parent then o.Parent = parent end
+    return o
+end
+
+local function corner(p, r) return new("UICorner", { CornerRadius = UDim.new(0, r) }, p) end
+local function stroke(p, c, t)
+    return new("UIStroke", { Color = c, Thickness = t or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, p)
+end
+
+local orders = newWeak()
+local function order(p)
+    local n = (orders[p] or 0) + 1
+    orders[p] = n
+    return n
+end
+
+local function addRefresh(fn) table.insert(refreshers, fn) end
+
+refreshAll = function()
+    for _, fn in ipairs(refreshers) do pcall(fn) end
+end
+
+applyAccent = function()
+    local i = math.clamp(math.floor(S.Accent), 1, #Accents)
+    S.Accent = i
+    Theme.accent = Accents[i][2]
+end
+
+screen = new("ScreenGui", {
+    Name = rname(),
+    ResetOnSpawn = false,
+    IgnoreGuiInset = true,
+    DisplayOrder = 9999,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+ours[screen] = true
+if type(syn) == "table" and type(syn.protect_gui) == "function" then pcall(syn.protect_gui, screen) end
+screen.Parent = State.uiParent
+
+local W, H = 700, 470
+local win = new("Frame", {
+    Size = UDim2.fromOffset(W, H),
+    Position = UDim2.new(0.5, -W / 2, 0.5, -H / 2),
+    BackgroundColor3 = Theme.bg,
+    BorderSizePixel = 0,
+}, screen)
+local uiScale = new("UIScale", { Scale = S.Scale / 100 }, win)
+corner(win, 8)
+stroke(win, Theme.line, 1)
+
+local topbar = new("Frame", { Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = Theme.panel, BorderSizePixel = 0 }, win)
+corner(topbar, 8)
+new("Frame", {
+    Size = UDim2.new(1, 0, 0, 10), Position = UDim2.new(0, 0, 1, -10),
+    BackgroundColor3 = Theme.panel, BorderSizePixel = 0,
+}, topbar)
+local titleMark = new("Frame", {
+    Size = UDim2.fromOffset(9, 9), Position = UDim2.fromOffset(15, 15),
+    BackgroundColor3 = Theme.accent, BorderSizePixel = 0, Rotation = 45,
+}, topbar)
+new("TextLabel", {
+    Position = UDim2.fromOffset(34, 0), Size = UDim2.new(0, 220, 1, 0), BackgroundTransparency = 1,
+    Text = "FUNKY BENCH", Font = FONT_HEAD, TextSize = 20, TextColor3 = Theme.text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, topbar)
+local topStatus = new("TextLabel", {
+    AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -32, 0, 0), Size = UDim2.new(0, 320, 1, 0),
+    BackgroundTransparency = 1, Text = "", Font = FONT_BODY, TextSize = 11, TextColor3 = Theme.dim,
+    TextXAlignment = Enum.TextXAlignment.Right,
+}, topbar)
+local statusDot = new("Frame", {
+    AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -16, 0.5, 0), Size = UDim2.fromOffset(9, 9),
+    BackgroundColor3 = Theme.dim, BorderSizePixel = 0,
+}, topbar)
+corner(statusDot, 5)
+new("Frame", { -- hairline under the topbar
+    Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = Theme.line, BorderSizePixel = 0,
+}, topbar)
+
+local sidebar = new("Frame", {
+    Position = UDim2.fromOffset(0, 39), Size = UDim2.new(0, 156, 1, -64),
+    BackgroundColor3 = Theme.panel, BorderSizePixel = 0,
+}, win)
+new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, sidebar)
+new("UIPadding", { PaddingTop = UDim.new(0, 10), PaddingLeft = UDim.new(0, 6) }, sidebar)
+
+local content = new("Frame", {
+    Position = UDim2.fromOffset(156, 39), Size = UDim2.new(1, -156, 1, -64), BackgroundTransparency = 1,
+}, win)
+
+local footer = new("Frame", {
+    Position = UDim2.new(0, 0, 1, -25), Size = UDim2.new(1, 0, 0, 25), BackgroundColor3 = Theme.panel, BorderSizePixel = 0,
+}, win)
+corner(footer, 8)
+new("Frame", { Size = UDim2.new(1, 0, 0, 10), BackgroundColor3 = Theme.panel, BorderSizePixel = 0 }, footer)
+new("TextLabel", {
+    Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1,
+    Text = "funky bench autoplayer v" .. VERSION .. " (" .. BUILD_DATE .. ")",
+    Font = FONT_BODY, TextSize = 11, TextColor3 = Theme.dim,
+}, footer)
+
+-- toast + HUD
+local toast = new("TextLabel", {
+    AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -40), Size = UDim2.fromOffset(300, 28),
+    BackgroundColor3 = Theme.panel, Text = "", Font = FONT_BODY, TextSize = 12, TextColor3 = Theme.text, Visible = false,
+}, screen)
+corner(toast, 5)
+local toastStroke = stroke(toast, Theme.accent, 1)
+local toastId = 0
+local function notify(text)
+    toast.Text = text
+    toast.Visible = true
+    toastStroke.Color = Theme.accent
+    local id = os.clock()
+    toastId = id
+    task.delay(1.6, function()
+        if toastId == id and toast.Parent then toast.Visible = false end
+    end)
+end
+
+local hud = new("TextLabel", {
+    AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 6), Size = UDim2.fromOffset(0, 24),
+    AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = Theme.panel, BackgroundTransparency = 0.1,
+    Text = "", Font = FONT_BODY, TextSize = 12, TextColor3 = Theme.text,
+}, screen)
+corner(hud, 5)
+local hudStroke = stroke(hud, Theme.line, 1)
+new("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }, hud)
+
+-- quick toggle docked bottom-left of the sidebar
+local quick = new("TextButton", {
+    Position = UDim2.new(0, 10, 1, -72), Size = UDim2.fromOffset(136, 36), BackgroundColor3 = Theme.panel2,
+    Text = "", AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 3,
+}, win)
+corner(quick, 6)
+local quickStroke = stroke(quick, Theme.line, 1)
+local quickLabel = new("TextLabel", {
+    Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", Font = FONT_HEAD, TextSize = 16,
+    TextColor3 = Theme.text, ZIndex = 4,
+}, quick)
+addRefresh(function()
+    quickLabel.Text = S.Enabled and "AUTOPLAY  ON" or "AUTOPLAY  OFF"
+    quickLabel.TextColor3 = S.Enabled and Color3.new(1, 1, 1) or Theme.dim
+    tween(quick, 0.14, { BackgroundColor3 = S.Enabled and Theme.accent or Theme.panel2 })
+    quickStroke.Color = S.Enabled and Theme.accent or Theme.line
+end)
+quick.MouseButton1Click:Connect(function()
+    S.Enabled = not S.Enabled
+    if not S.Enabled then releaseAll() end
+    refreshAll()
+    notify("autoplay " .. (S.Enabled and (State.ready and "ON" or "ON, waiting for target") or "OFF"))
+end)
+
+-- tooltips
+local tipLabel = new("TextLabel", {
+    Size = UDim2.fromOffset(0, 0), AutomaticSize = Enum.AutomaticSize.XY, BackgroundColor3 = Theme.panel,
+    Text = "", Font = FONT_BODY, TextSize = 11, TextColor3 = Theme.text, TextWrapped = true, Visible = false,
+    ZIndex = 20, TextXAlignment = Enum.TextXAlignment.Left,
+}, screen)
+corner(tipLabel, 4)
+stroke(tipLabel, Theme.line, 1)
+new("UIPadding", {
+    PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 5), PaddingBottom = UDim.new(0, 5),
+}, tipLabel)
+new("UISizeConstraint", { MaxSize = Vector2.new(280, 400) }, tipLabel)
+
+local Tips = {
+    ["autoplay"] = "master switch. keys are only sent while this is on and the lane frames are found.",
+    ["toggle key"] = "global hotkey for autoplay.",
+    ["field side"] = "auto detects which field is yours by pressing lane keys and watching which receptors react. both plays the opponent field too.",
+    ["hold notes"] = "keep the key down while a hold tail overlaps the receptor.",
+    ["hit window"] = "how close to the receptor a note must be before the tap fires. raise it if notes get missed at high scroll speed.",
+    ["lead"] = "fire earlier (+) or later (-) than the hit window. raise if hits land late.",
+    ["tap length"] = "how long each tap holds the key down.",
+    ["miss chance"] = "chance to skip a plain tap. never skips hold notes.",
+    ["jitter"] = "random delay added to each tap.",
+    ["note size match"] = "how close a moving object's size must be to the receptor to count as a note.",
+    ["debug outlines"] = "draw boxes on every lane frame. red active, green pressed, gray unused.",
+    ["detect my side (press lane keys)"] = "taps each lane key and checks which field's receptors react to it. works best between notes.",
+    ["dump lanes (run mid-song)"] = "writes moving objects, attributes and the Game tree to workspace/FunkyBench/dump.txt and the clipboard.",
+    ["menu scale"] = "resize the whole window.",
+    ["status bar"] = "small status chip at the top of the screen.",
+    ["accent"] = "menu color.",
+}
+
+local function attachTip(inst, key)
+    local text = Tips[key]
+    if not text then return end
+    inst.MouseEnter:Connect(function()
+        tipLabel.Text = text
+        tipLabel.Visible = true
+        local m = UserInputService:GetMouseLocation()
+        tipLabel.Position = UDim2.fromOffset(m.X + 14, m.Y + 18)
+    end)
+    inst.MouseLeave:Connect(function() tipLabel.Visible = false end)
+end
+
+-- drag handling (window + sliders share one handler)
+local activeDrag = nil
+local capture = nil
+
+topbar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        local start = input.Position
+        local wp = win.Position
+        activeDrag = function(p)
+            win.Position = UDim2.new(wp.X.Scale, wp.X.Offset + (p.X - start.X), wp.Y.Scale, wp.Y.Offset + (p.Y - start.Y))
+        end
+    end
+end)
+
+-- tabs
+local tabs = {}
+
+local function selectTab(t)
+    for _, o in ipairs(tabs) do
+        local on = (o == t)
+        if on and not o.page.Visible then
+            o.page.Position = UDim2.fromOffset(0, 10)
+            tween(o.page, 0.16, { Position = UDim2.fromOffset(0, 0) })
+        end
+        o.page.Visible = on
+        o.bar.Visible = on
+        tween(o.label, 0.12, { TextColor3 = on and Theme.text or Theme.dim })
+        o.btn.BackgroundTransparency = on and 0.5 or 1
+    end
+end
+
+local function column(parent, xScale)
+    local sf = new("ScrollingFrame", {
+        BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.new(xScale, 0, 0, 0),
+        Size = UDim2.new(0.5, 0, 1, 0), ScrollBarThickness = 3, ScrollBarImageColor3 = Theme.line,
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+    }, parent)
+    new("UIPadding", {
+        PaddingTop = UDim.new(0, 10), PaddingLeft = UDim.new(0, 10),
+        PaddingRight = UDim.new(0, 10), PaddingBottom = UDim.new(0, 10),
+    }, sf)
+    new("UIListLayout", { Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder }, sf)
+    return sf
+end
+
+local function addTab(name, hint)
+    local btn = new("TextButton", {
+        Size = UDim2.new(1, -12, 0, 36), BackgroundColor3 = Theme.panel2, BackgroundTransparency = 1,
+        Text = "", AutoButtonColor = false, BorderSizePixel = 0, LayoutOrder = #tabs + 1,
+    }, sidebar)
+    corner(btn, 5)
+    local bar = new("Frame", {
+        Size = UDim2.new(0, 3, 1, -12), Position = UDim2.fromOffset(0, 6),
+        BackgroundColor3 = Theme.accent, BorderSizePixel = 0, Visible = false,
+    }, btn)
+    corner(bar, 2)
+    local label = new("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(14, 3), Size = UDim2.new(1, -14, 0, 16),
+        Text = string.lower(name), Font = FONT_BODY, TextSize = 13, TextColor3 = Theme.dim,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, btn)
+    new("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(14, 19), Size = UDim2.new(1, -14, 0, 12),
+        Text = hint, Font = FONT_BODY, TextSize = 9, TextColor3 = Theme.line, TextXAlignment = Enum.TextXAlignment.Left,
+    }, btn)
+    local page = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false }, content)
+    local t = { btn = btn, bar = bar, label = label, page = page, left = column(page, 0), right = column(page, 0.5) }
+    table.insert(tabs, t)
+    btn.MouseButton1Click:Connect(function() selectTab(t) end)
+    btn.MouseEnter:Connect(function() if not page.Visible then btn.BackgroundTransparency = 0.8 end end)
+    btn.MouseLeave:Connect(function() if not page.Visible then btn.BackgroundTransparency = 1 end end)
+    addRefresh(function() bar.BackgroundColor3 = Theme.accent end)
+    return t
+end
+
+local function Group(col, title)
+    local g = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = Theme.panel,
+        BorderSizePixel = 0, LayoutOrder = order(col),
+    }, col)
+    corner(g, 6)
+    stroke(g, Theme.line, 1)
+    new("UIPadding", {
+        PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 10),
+        PaddingLeft = UDim.new(0, 11), PaddingRight = UDim.new(0, 11),
+    }, g)
+    new("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, g)
+    local head = new("TextButton", {
+        Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+        LayoutOrder = order(g),
+    }, g)
+    local hl = new("TextLabel", {
+        Size = UDim2.new(1, -16, 1, 0), BackgroundTransparency = 1, Text = string.upper(title), Font = FONT_HEAD,
+        TextSize = 14, TextColor3 = Theme.dim, TextXAlignment = Enum.TextXAlignment.Left,
+    }, head)
+    local chev = new("TextLabel", {
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.fromOffset(14, 16),
+        BackgroundTransparency = 1, Text = "-", Font = FONT_BODY, TextSize = 13, TextColor3 = Theme.dim,
+    }, head)
+    local open = true
+    head.MouseButton1Click:Connect(function()
+        open = not open
+        chev.Text = open and "-" or "+"
+        for _, ch in ipairs(g:GetChildren()) do
+            if ch:IsA("GuiObject") and ch ~= head then ch.Visible = open end
+        end
+    end)
+    head.MouseEnter:Connect(function() hl.TextColor3 = Theme.text end)
+    head.MouseLeave:Connect(function() hl.TextColor3 = Theme.dim end)
+    return g
+end
+
+local function rowLabel(row, text, widthOffset)
+    return new("TextLabel", {
+        Size = UDim2.new(1, -widthOffset, 1, 0), BackgroundTransparency = 1, Text = text, Font = FONT_BODY,
+        TextSize = 12, TextColor3 = Theme.text, TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+end
+
+local function Toggle(g, text, get, set)
+    local row = new("TextButton", {
+        Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+        LayoutOrder = order(g),
+    }, g)
+    rowLabel(row, text, 48)
+    attachTip(row, text)
+    local track = new("Frame", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(36, 18),
+        BackgroundColor3 = Theme.panel2, BorderSizePixel = 0,
+    }, row)
+    corner(track, 9)
+    stroke(track, Theme.line, 1)
+    local knob = new("Frame", {
+        Size = UDim2.fromOffset(12, 12), Position = UDim2.fromOffset(3, 3), BackgroundColor3 = Theme.dim, BorderSizePixel = 0,
+    }, track)
+    corner(knob, 6)
+    local function refresh()
+        local on = get()
+        tween(track, 0.14, { BackgroundColor3 = on and Theme.accent or Theme.panel2 })
+        tween(knob, 0.14, {
+            Position = on and UDim2.fromOffset(21, 3) or UDim2.fromOffset(3, 3),
+            BackgroundColor3 = on and Color3.new(1, 1, 1) or Theme.dim,
+        })
+    end
+    row.MouseButton1Click:Connect(function()
+        set(not get())
+        refresh()
+    end)
+    addRefresh(refresh)
+    refresh()
+end
+
+local function Slider(g, text, key, fmt)
+    local r = Range[key]
+    local mn, mx, st = r[1], r[2], r[3]
+    local row = new("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, LayoutOrder = order(g) }, g)
+    new("TextLabel", {
+        Size = UDim2.new(1, -84, 0, 14), BackgroundTransparency = 1, Text = text, Font = FONT_BODY,
+        TextSize = 12, TextColor3 = Theme.text, TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    attachTip(row, text)
+    local val = new("TextLabel", {
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.fromOffset(84, 14),
+        BackgroundTransparency = 1, Text = "", Font = FONT_BODY, TextSize = 12, TextColor3 = Theme.dim,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, row)
+    local track = new("TextButton", {
+        Position = UDim2.fromOffset(0, 21), Size = UDim2.new(1, 0, 0, 8), BackgroundColor3 = Theme.panel2,
+        Text = "", AutoButtonColor = false, BorderSizePixel = 0,
+    }, row)
+    corner(track, 4)
+    local fill = new("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = Theme.accent, BorderSizePixel = 0 }, track)
+    corner(fill, 4)
+    local function refresh()
+        local v = S[key]
+        fill.Size = UDim2.fromScale(math.clamp((v - mn) / (mx - mn), 0, 1), 1)
+        fill.BackgroundColor3 = Theme.accent
+        val.Text = fmt and fmt(v) or tostring(v)
+    end
+    local function apply(pos)
+        local a = math.clamp((pos.X - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+        S[key] = math.clamp(math.floor((mn + a * (mx - mn)) / st + 0.5) * st, mn, mx)
+        refresh()
+    end
+    track.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            activeDrag = apply
+            apply(input.Position)
+        end
+    end)
+    addRefresh(refresh)
+    refresh()
+end
+
+local function Button(g, text, cb)
+    local b = new("TextButton", {
+        Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = Theme.panel2, Text = text, Font = FONT_BODY, TextSize = 12,
+        TextColor3 = Theme.text, AutoButtonColor = false, BorderSizePixel = 0, LayoutOrder = order(g),
+    }, g)
+    corner(b, 5)
+    local st = stroke(b, Theme.line, 1)
+    attachTip(b, text)
+    b.MouseEnter:Connect(function()
+        tween(b, 0.1, { BackgroundColor3 = Theme.line })
+        st.Color = Theme.accent
+    end)
+    b.MouseLeave:Connect(function()
+        tween(b, 0.1, { BackgroundColor3 = Theme.panel2 })
+        st.Color = Theme.line
+    end)
+    b.MouseButton1Click:Connect(function() cb() end)
+end
+
+local function sideButtonRow(g, text)
+    local row = new("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = order(g) }, g)
+    rowLabel(row, text, 100)
+    attachTip(row, text)
+    local b = new("TextButton", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(96, 22),
+        BackgroundColor3 = Theme.panel2, Text = "", Font = FONT_BODY, TextSize = 11, TextColor3 = Theme.text,
+        AutoButtonColor = false, BorderSizePixel = 0,
+    }, row)
+    corner(b, 4)
+    stroke(b, Theme.line, 1)
+    return b
+end
+
+local function Keybind(g, text, get, set)
+    local b = sideButtonRow(g, text)
+    local function refresh() b.Text = get() end
+    b.MouseButton1Click:Connect(function()
+        if capture then capture.finish(nil) end
+        b.Text = "press key..."
+        b.TextColor3 = Theme.accent
+        capture = {
+            finish = function(name)
+                capture = nil
+                b.TextColor3 = Theme.text
+                if name then set(name) end
+                refresh()
+            end,
+        }
+    end)
+    addRefresh(refresh)
+    refresh()
+end
+
+local function Cycle(g, text, options, get, set)
+    local b = sideButtonRow(g, text)
+    local function refresh() b.Text = options[get()] or "?" end
+    b.MouseButton1Click:Connect(function()
+        local n = get() + 1
+        if n > #options then n = 1 end
+        set(n)
+        refresh()
+    end)
+    addRefresh(refresh)
+    refresh()
+end
+
+local function Readout(g, fn)
+    local l = new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = "",
+        Font = FONT_BODY, TextSize = 11, TextColor3 = Theme.text, TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, LayoutOrder = order(g),
+    }, g)
+    table.insert(readouts, function() l.Text = fn() end)
+end
+
+local function Note(g, text)
+    new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = text,
+        Font = FONT_BODY, TextSize = 11, TextColor3 = Theme.dim, TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, LayoutOrder = order(g),
+    }, g)
+end
+
+local function LaneMeter(g)
+    local row = new("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, LayoutOrder = order(g) }, g)
+    new("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder,
+    }, row)
+    local cells = {}
+    for i = 1, LANES do
+        local c = new("Frame", {
+            Size = UDim2.new(0.25, -5, 1, 0), BackgroundColor3 = Theme.panel2, BorderSizePixel = 0, LayoutOrder = i,
+        }, row)
+        corner(c, 5)
+        local st = stroke(c, Theme.line, 1)
+        local lb = new("TextLabel", {
+            Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", Font = FONT_HEAD, TextSize = 14,
+            TextColor3 = Theme.text,
+        }, c)
+        cells[i] = { frame = c, stroke = st, label = lb }
+    end
+    table.insert(fastUpdaters, function()
+        for i = 1, LANES do
+            local cell = cells[i]
+            local on = lanes[i].down
+            cell.frame.BackgroundColor3 = on and Theme.accent or Theme.panel2
+            cell.stroke.Color = on and Theme.accent or Theme.line
+            cell.label.Text = string.upper(string.sub(S.Keys[i], 1, 5))
+            cell.label.TextColor3 = on and Color3.new(1, 1, 1) or Theme.dim
+        end
+    end)
+end
+
+-- tap-rate graph: bars of taps per second over the last ~10 s
+local function TapGraph(g)
+    local BARS = 40
+    local box = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 56), BackgroundColor3 = Theme.panel2, BorderSizePixel = 0, ClipsDescendants = true,
+        LayoutOrder = order(g),
+    }, g)
+    corner(box, 5)
+    local bars = {}
+    for i = 1, BARS do
+        bars[i] = new("Frame", {
+            AnchorPoint = Vector2.new(0, 1), Position = UDim2.new((i - 1) / BARS, 1, 1, -2),
+            Size = UDim2.new(1 / BARS, -2, 0, 1), BackgroundColor3 = Theme.accent, BorderSizePixel = 0,
+        }, box)
+    end
+    local peak = new("TextLabel", {
+        Position = UDim2.fromOffset(6, 3), Size = UDim2.new(1, -12, 0, 12), BackgroundTransparency = 1, Text = "",
+        Font = FONT_BODY, TextSize = 10, TextColor3 = Theme.dim, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 2,
+    }, box)
+    local hist = {}
+    local lastTaps = stats.taps
+    table.insert(readouts, function()
+        local rate = (stats.taps - lastTaps) * 4
+        lastTaps = stats.taps
+        table.insert(hist, rate)
+        if #hist > BARS then table.remove(hist, 1) end
+        local mx = 8
+        for _, v in ipairs(hist) do mx = math.max(mx, v) end
+        for i = 1, BARS do
+            local v = hist[i - (BARS - #hist)] or 0
+            bars[i].Size = UDim2.new(1 / BARS, -2, 0, math.max(1, math.floor((v / mx) * 40)))
+            bars[i].BackgroundColor3 = Theme.accent
+        end
+        peak.Text = string.format("taps/s  now %d  peak %d", hist[#hist] or 0, mx > 8 and mx or 0)
+    end)
+end
+
+-- tab: autoplay
+local sideOptions = { "auto", "both", "left", "right" }
+local function sideLabel()
+    if S.Side == 1 then
+        return "auto:" .. (State.resolvedSide and string.lower(State.resolvedSide) or (State.calibrating and "..." or "?"))
+    end
+    return sideOptions[S.Side]
+end
+local tPlay = addTab("Autoplay", "master, timing, humanize")
+do
+    local g = Group(tPlay.left, "Master")
+    Toggle(g, "autoplay", function() return S.Enabled end, function(v)
+        S.Enabled = v
+        if not v then releaseAll() end
+        refreshAll()
+    end)
+    Keybind(g, "toggle key", function() return S.ToggleKey end, function(n) S.ToggleKey = n end)
+    Cycle(g, "field side", sideOptions, function() return S.Side end, function(n) S.Side = n end)
+    Toggle(g, "hold notes", function() return S.HoldNotes end, function(v) S.HoldNotes = v end)
+
+    local t = Group(tPlay.left, "Timing")
+    Slider(t, "hit window", "TolerancePx", function(v) return v .. " px" end)
+    Slider(t, "lead", "LeadMs", function(v) return v .. " ms" end)
+    Slider(t, "tap length", "HoldMs", function(v) return v .. " ms" end)
+    Note(t, "uncalibrated. raise lead if hits land late, lower it if early.")
+
+    local h = Group(tPlay.left, "Humanize")
+    Toggle(h, "enabled", function() return S.Humanize end, function(v) S.Humanize = v end)
+    Slider(h, "miss chance", "MissChance", function(v) return v .. " %" end)
+    Slider(h, "jitter", "JitterMs", function(v) return v .. " ms" end)
+
+    local m = Group(tPlay.right, "Lanes")
+    LaneMeter(m)
+    TapGraph(m)
+    local s = Group(tPlay.right, "Status")
+    Readout(s, function()
+        return string.format("autoplay  %s\ntarget    %s\nside      %s\ntaps      %d\nskipped   %d\nfps       %.0f",
+            S.Enabled and "ON" or "off", State.status, sideLabel(), stats.taps, stats.skipped, State.fps)
+    end)
+    local lg = Group(tPlay.right, "Log")
+    Readout(lg, function() return table.concat(logLines, "\n") end)
+end
+
+-- tab: target
+local tDet = addTab("Target", "side, debug, dump")
+do
+    local g = Group(tDet.left, "Field")
+    Readout(g, function()
+        if not State.ready then return State.status end
+        return string.format("Window.Game.Fields\nlane frames  %d\nref size     %.0f x %.0f px\ntracked      %d objects",
+            #State.cols, State.refW, State.refH, State.trackedCount)
+    end)
+    Cycle(g, "field side", sideOptions, function() return S.Side end, function(n) S.Side = n end)
+    Button(g, "detect my side (press lane keys)", function()
+        State.resolvedSide = nil
+        State.status = "detecting your side..."
+        resolveSide()
+    end)
+    Toggle(g, "debug outlines", function() return S.Debug end, function(v) S.Debug = v end)
+    Note(g, "outlines: red = active lane, green = key down, gray = side not selected.")
+
+    local f = Group(tDet.right, "Notes")
+    Slider(f, "note size match", "SizeTolPct", function(v) return v .. " %" end)
+    Button(f, "dump lanes (run mid-song)", dumpNow)
+    Note(f, "dump writes workspace/FunkyBench/dump.txt and the clipboard: moving objects with paths, attributes, tree. send it if notes still do not fire.")
+end
+
+-- tab: keys
+local tKeys = addTab("Keys", "lane binds")
+do
+    local g = Group(tKeys.left, "Lane keys")
+    for i = 1, LANES do
+        Keybind(g, "lane " .. i .. " (" .. string.lower(LANE_NAMES[i]) .. ")", function() return S.Keys[i] end,
+            function(n) S.Keys[i] = n end)
+    end
+    Note(g, "defaults are assumed, not read from the game. set them to your in-game binds. lane 1 is the leftmost receptor.")
+    local m = Group(tKeys.right, "Menu")
+    Keybind(m, "menu key", function() return S.MenuKey end, function(n) S.MenuKey = n end)
+end
+
+-- tab: config
+local tCfg = addTab("Config", "profile, look, unload")
+do
+    local g = Group(tCfg.left, "Profile")
+    Button(g, "save config", saveConfig)
+    Button(g, "load config", loadConfig)
+    Button(g, "reset to defaults", function()
+        local keep = S.Enabled
+        S = deepcopy(Defaults)
+        S.Enabled = keep
+        applyAccent()
+        refreshAll()
+        log("settings reset")
+    end)
+    Note(g, hasFS and ("file: " .. CONFIG_FILE) or "this executor has no file functions, save/load disabled")
+
+    local v = Group(tCfg.right, "Appearance")
+    local names = {}
+    for i, a in ipairs(Accents) do names[i] = a[1] end
+    Cycle(v, "accent", names, function() return S.Accent end, function(n)
+        S.Accent = n
+        applyAccent()
+        refreshAll()
+    end)
+    Slider(v, "menu scale", "Scale", function(x) return x .. " %" end)
+    Toggle(v, "status bar", function() return S.HUD end, function(x) S.HUD = x end)
+    local u = Group(tCfg.right, "Session")
+    Button(u, "unload", function() if env.__FA_UNLOAD then env.__FA_UNLOAD() end end)
+end
+
+addRefresh(function()
+    titleMark.BackgroundColor3 = Theme.accent
+    uiScale.Scale = S.Scale / 100
+    hudStroke.Color = S.Enabled and Theme.accent or Theme.line
+end)
+
+-- refresh loops
+task.spawn(function()
+    while alive do
+        if win.Visible then
+            for _, fn in ipairs(readouts) do pcall(fn) end
+            topStatus.Text = (S.Enabled and "ON" or "off") .. "  |  " .. State.status
+            statusDot.BackgroundColor3 = (S.Enabled and State.ready and State.status ~= "side unresolved (enable autoplay or press detect)")
+                and Theme.good or (S.Enabled and Theme.accent or Theme.dim)
+        end
+        task.wait(0.25)
+    end
+end)
+
+task.spawn(function()
+    while alive do
+        if win.Visible then
+            for _, fn in ipairs(fastUpdaters) do pcall(fn) end
+        end
+        hud.Visible = S.HUD
+        if S.HUD then
+            hud.Text = string.format("FUNKY BENCH  %s  |  %s  |  taps %d", S.Enabled and "ON" or "off",
+                sideLabel(), stats.taps)
+            hud.TextColor3 = S.Enabled and Theme.accent or Theme.dim
+            hudStroke.Color = S.Enabled and Theme.accent or Theme.line
+        end
+        task.wait(0.05)
+    end
+end)
+
+-- global input
+table.insert(conns, UserInputService.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement and tipLabel.Visible then
+        local m = UserInputService:GetMouseLocation()
+        tipLabel.Position = UDim2.fromOffset(m.X + 14, m.Y + 18)
+    end
+    if activeDrag and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        activeDrag(input.Position)
+    end
+end))
+
+table.insert(conns, UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        activeDrag = nil
+    end
+end))
+
+table.insert(conns, UserInputService.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    local name = input.KeyCode.Name
+    if capture then
+        local c = capture
+        if input.KeyCode == Enum.KeyCode.Escape then c.finish(nil) else c.finish(name) end
+        return
+    end
+    if UserInputService:GetFocusedTextBox() then return end
+    if name == S.MenuKey then
+        win.Visible = not win.Visible
+        if win.Visible then
+            local base = S.Scale / 100
+            uiScale.Scale = base * 0.95
+            tween(uiScale, 0.14, { Scale = base })
+        end
+    elseif name == S.ToggleKey then
+        S.Enabled = not S.Enabled
+        if not S.Enabled then releaseAll() end
+        refreshAll()
+        notify("autoplay " .. (S.Enabled and (State.ready and "ON" or "ON, waiting for target") or "OFF"))
+    end
+end))
+
+table.insert(conns, RunService.RenderStepped:Connect(onFrame))
+
+-- teardown (single path for unload and re-execute)
+env.__FA_UNLOAD = function()
+    if not alive then return end
+    alive = false
+    S.Enabled = false
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    for _, c in ipairs(State.trackConns) do pcall(function() c:Disconnect() end) end
+    releaseAll()
+    pcall(function() screen:Destroy() end)
+    if dbgGui then pcall(function() dbgGui:Destroy() end) end
+    env.__FA_UNLOAD = nil
+    print("[FA] unloaded")
+end
+
+applyAccent()
+refreshAll()
+selectTab(tPlay)
+State.status = "searching for Window.Game.Fields"
+log("loaded. " .. S.MenuKey .. " = menu, " .. S.ToggleKey .. " = toggle. keys are assumed, check the KEYS tab")
